@@ -39,7 +39,7 @@ swatch sweep showed pure blue `#0000ff` renders cleanest, so the EzData
 image-display quantizer is not identical to M5GFX — verify inks on the actual
 device. There is no native gray, cream, or orange — map those to black/white.
 
-Two more rules keep flat fills solid: `generate_dashboard.py` exposes these as
+Two more rules keep flat fills solid: `papercolor/rendering.py` exposes these as
 the `EPD_*` constants and uses them exclusively, and it sets `draw.fontmode =
 "1"` so text is drawn without antialiasing (antialiased glyph edges are
 off-palette tones the firmware would otherwise dither, the grain most visible as

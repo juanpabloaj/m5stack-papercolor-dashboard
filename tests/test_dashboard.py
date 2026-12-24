@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from PIL import Image
 
 import generate_dashboard as dashboard
+from papercolor import rendering
 
 
 NOW = datetime(2026, 12, 24, 13, 30, tzinfo=ZoneInfo("America/Santiago"))
@@ -66,7 +67,7 @@ class AirQualityTests(unittest.TestCase):
             (201, "Very unhealthy"), (300, "Very unhealthy"), (301, "Hazardous"),
         ]:
             with self.subTest(aqi=value):
-                self.assertEqual(dashboard.aqi_style(value)[0], expected)
+                self.assertEqual(rendering.aqi_style(value)[0], expected)
 
 
 class UploadTests(unittest.TestCase):
@@ -112,7 +113,7 @@ class UploadTests(unittest.TestCase):
         air = {"current": {"us_aqi": 160, "pm2_5": 8}}
         self.request.side_effect = [TimeoutError(), air, TimeoutError()]
         with patch.object(
-            dashboard, "draw_centered_stack", wraps=dashboard.draw_centered_stack
+            rendering, "draw_centered_stack", wraps=rendering.draw_centered_stack
         ) as draw:
             dashboard.main()
         lines = draw.call_args.args[2]
