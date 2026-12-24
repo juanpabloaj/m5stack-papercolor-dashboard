@@ -95,3 +95,16 @@ class TypographyTests(unittest.TestCase):
         ]:
             self.assertEqual(image.crop(box).getcolors()[0][1], ImageColor.getrgb(color))
             self.assertEqual(len(image.crop(box).getcolors()), 1)
+
+
+class SignatureTests(unittest.TestCase):
+    def test_ignore_clock_but_keep_date_and_cache_status(self):
+        from dataclasses import replace
+        data = sample()
+        digest = view.content_digest(view.render_dashboard(data, NOW))
+        later = view.render_dashboard(data, NOW.replace(hour=20, minute=58))
+        tomorrow = view.render_dashboard(data, NOW + timedelta(days=1))
+        cached = view.render_dashboard(replace(data, cached=("air",)), NOW)
+        self.assertEqual(digest, view.content_digest(later))
+        self.assertNotEqual(digest, view.content_digest(tomorrow))
+        self.assertNotEqual(digest, view.content_digest(cached))

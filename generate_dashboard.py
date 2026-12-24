@@ -3,18 +3,24 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
+import random
 import time as time_module
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from papercolor.models import AirQuality, DashboardData, DayAir, DayWeather, TodoistTask, Weather
-from papercolor.rendering import render_dashboard
+from papercolor.cache import LocalState, fingerprint
+from papercolor.models import (
+    AirQuality, DashboardData, DayAir, DayWeather, TodoistTask, Weather,
+)
+from papercolor.rendering import content_digest, render_dashboard
 
 OUT = Path("papercolor_dashboard_test.png")
 FORECAST_DAYS = 3
@@ -53,10 +59,10 @@ def http_retries() -> int:
 
 
 def http_retry_delay_seconds() -> float:
-    return float(os.environ.get("HTTP_RETRY_DELAY_SECONDS", "5"))
+    return float(os.environ.get("HTTP_RETRY_DELAY_SECONDS", "1"))
 
 
-def http_timeout_seconds(default: int = 20) -> int:
+def http_timeout_seconds(default: int = 10) -> int:
     return int(os.environ.get("HTTP_TIMEOUT_SECONDS", str(default)))
 
 
@@ -176,12 +182,11 @@ def daily_rain_probability(daily: dict, index: int) -> int | None:
     return round(values[index])
 
 
-def fetch_weather(now: datetime | None = None) -> Weather:
+def fetch_weather(now: datetime, state: LocalState) -> tuple[Weather, bool]:
     lat = required_env("WEATHER_LAT")
     lon = required_env("WEATHER_LON")
     location = required_env("WEATHER_LOCATION")
     timezone = required_env("WEATHER_TIMEZONE")
-    now = now or datetime.now(ZoneInfo(timezone))
 
     params = {
         "latitude": lat,
@@ -206,10 +211,14 @@ def fetch_weather(now: datetime | None = None) -> Weather:
         "timezone": timezone,
         "forecast_days": str(FORECAST_DAYS),
     }
-    data = request_json(
-        "https://api.open-meteo.com/v1/forecast", params=params
+    return state.resolve(
+        "weather", now, 60, fingerprint(params, now.date().isoformat()),
+        lambda: request_json("https://api.open-meteo.com/v1/forecast", params=params),
+        lambda data: parse_weather(data, now, location),
     )
 
+
+def parse_weather(data: dict, now: datetime, location: str) -> Weather:
     current = data["current"]
     daily = data["daily"]
     rain_summary = rain_probability_summary(data.get("hourly", {}), now)
@@ -248,35 +257,35 @@ def urlopen_with_retries(
     retryable_statuses = {429, 500, 502, 503, 504}
     attempts = max(1, http_retries())
     delay = max(0.0, http_retry_delay_seconds())
-    last_error: Exception | None = None
-
     for attempt in range(1, attempts + 1):
+        retry_after = 0
         try:
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 return response.read()
         except urllib.error.HTTPError as exc:
-            last_error = exc
-            retryable = exc.code in retryable_statuses
-            if not retryable or attempt == attempts:
+            if exc.code not in retryable_statuses or attempt == attempts:
                 raise
-        except (urllib.error.URLError, TimeoutError) as exc:
-            last_error = exc
+            reason = str(exc.code)
+            header = exc.headers.get("Retry-After") if exc.headers else None
+            if header:
+                # Avoid retrying early or blocking a scheduled run for minutes.
+                if not header.isdecimal() or int(header) > 30:
+                    raise
+                retry_after = int(header)
+            exc.close()
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
             if attempt == attempts:
                 raise
+            reason = type(exc).__name__
 
+        wait = max(retry_after, random.uniform(0, min(delay, 30)))
         logger.warning(
-            "HTTP retry %d/%d for %s: %s",
-            attempt,
-            attempts,
-            req.full_url,
-            last_error,
+            "HTTP retry %d/%d for %s in %.2fs (%s)",
+            attempt, attempts, req.host, wait, reason,
         )
-        if delay > 0:
-            time_module.sleep(delay)
-
-    raise RuntimeError(
-        f"HTTP request failed after {attempts} attempts: {last_error}"
-    )
+        time_module.sleep(wait)
+        delay = min(30, delay * 2)
+    raise AssertionError("unreachable")
 
 
 def request_json(
@@ -308,26 +317,30 @@ def request_json(
     )
 
 
-def fetch_air_quality(now: datetime | None = None) -> AirQuality:
-    lat = required_env("WEATHER_LAT")
-    lon = required_env("WEATHER_LON")
-    timezone = required_env("WEATHER_TIMEZONE")
-    now = now or datetime.now(ZoneInfo(timezone))
-    data = request_json(
-        "https://air-quality-api.open-meteo.com/v1/air-quality",
-        params={
-            "latitude": lat,
-            "longitude": lon,
-            "current": "us_aqi,pm2_5",
-            "hourly": "pm2_5",
-            "forecast_days": str(FORECAST_DAYS),
-            "timezone": timezone,
-        },
+def fetch_air_quality(now: datetime, state: LocalState) -> tuple[AirQuality, bool]:
+    params = {
+        "latitude": required_env("WEATHER_LAT"),
+        "longitude": required_env("WEATHER_LON"),
+        "current": "us_aqi,pm2_5",
+        "hourly": "pm2_5",
+        "forecast_days": str(FORECAST_DAYS),
+        "timezone": required_env("WEATHER_TIMEZONE"),
+    }
+    url = "https://air-quality-api.open-meteo.com/v1/air-quality"
+    return state.resolve(
+        "air", now, 30, fingerprint(params, now.date().isoformat()),
+        lambda: request_json(url, params=params),
+        lambda data: parse_air_quality(data, now),
     )
+
+
+def parse_air_quality(data: dict, now: datetime) -> AirQuality:
     current = data.get("current", {})
     aqi = current.get("us_aqi")
     rounded_aqi = round(aqi) if aqi is not None else None
     pm25 = current.get("pm2_5")
+    if pm25 is not None and not math.isfinite(pm25):
+        raise ValueError("Invalid PM2.5 reading")
     hourly = data.get("hourly", {})
     days = {
         day: DayAir(
@@ -337,6 +350,8 @@ def fetch_air_quality(now: datetime | None = None) -> AirQuality:
         )
         for day, summary in daily_pm25_summary(hourly, now).items()
     }
+    if rounded_aqi is None and pm25 is None and not days:
+        raise ValueError("No air quality readings")
     return AirQuality(
         aqi=rounded_aqi,
         pm25=pm25,
@@ -415,16 +430,38 @@ def parse_todoist_due(
     return None
 
 
-def fetch_todoist_tasks(now: datetime) -> list[TodoistTask]:
+def fetch_todoist_tasks(
+    now: datetime, state: LocalState
+) -> tuple[list[TodoistTask], bool]:
     token = required_env("TODOIST_API_TOKEN")
-    query = os.environ.get("TODOIST_QUERY", "overdue | today")
-    limit = os.environ.get("TODOIST_TASK_LIMIT", "50")
-    data = request_json(
-        "https://api.todoist.com/api/v1/tasks/filter",
-        token=token,
-        params={"query": query, "lang": "en", "limit": limit},
+    params = {
+        "query": os.environ.get("TODOIST_QUERY", "overdue | today"),
+        "lang": "en",
+        "limit": os.environ.get("TODOIST_TASK_LIMIT", "50"),
+    }
+
+    def request_tasks() -> dict:
+        data = request_json(
+            "https://api.todoist.com/api/v1/tasks/filter", token=token, params=params
+        )
+        if not isinstance(data.get("results"), list):
+            raise ValueError("Missing or invalid Todoist results")
+        # Avoid storing descriptions, URLs or unrelated task metadata.
+        return {
+            "results": [
+                {k: task[k] for k in ("content", "due", "priority") if k in task}
+                for task in data["results"]
+            ]
+        }
+
+    return state.resolve(
+        "tasks", now, 10,
+        fingerprint(token, params, str(now.tzinfo), now.date().isoformat()),
+        request_tasks, lambda data: parse_todoist_tasks(data, now),
     )
 
+
+def parse_todoist_tasks(data: dict, now: datetime) -> list[TodoistTask]:
     tasks: list[TodoistTask] = []
     if not isinstance(data.get("results"), list):
         raise ValueError("Missing or invalid Todoist results")
@@ -492,56 +529,52 @@ def upload_to_ezdata(image_path: Path) -> dict:
     )
     return json.loads(
         urlopen_with_retries(
-            req, timeout=http_timeout_seconds(default=30)
+            req, timeout=http_timeout_seconds(default=20)
         ).decode("utf-8")
     )
 
 
-def generate_dashboard(*, require_data: bool = False) -> Path:
-    load_dotenv()
-    timezone = required_env("WEATHER_TIMEZONE")
-    now = datetime.now(ZoneInfo(timezone))
+def collect_data(now: datetime, state: LocalState) -> DashboardData:
+    sources = {
+        "weather": fetch_weather,
+        "air": fetch_air_quality,
+        "tasks": fetch_todoist_tasks,
+    }
+    values = {}
+    cached = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {
+            name: pool.submit(fetch, now, state) for name, fetch in sources.items()
+        }
+        for name, future in futures.items():
+            try:
+                values[name], from_cache = future.result()
+                if from_cache:
+                    cached.append(name)
+            except Exception as exc:
+                logger.warning("Could not fetch %s: %s", name, exc)
 
-    try:
-        weather = fetch_weather(now)
-    except Exception as exc:
-        logger.warning("Could not fetch weather: %s", exc)
-        weather = None
-
-    try:
-        air = fetch_air_quality(now)
-    except Exception as exc:
-        logger.warning("Could not fetch air quality: %s", exc)
-        air = AirQuality(aqi=None, pm25=None, days={})
-
-    try:
-        tasks: list[TodoistTask] | None = fetch_todoist_tasks(now)
-    except Exception as exc:
-        logger.warning("Could not fetch Todoist tasks: %s", exc)
-        tasks = None
-
-    # An empty task list is a valid update. Hourly air data alone is invisible
-    # without weather rows, so only count the current readings here.
-    if (
-        require_data
-        and weather is None
-        and air.aqi is None
-        and air.pm25 is None
-        and tasks is None
-    ):
-        raise NoDashboardData("No data available, skipping EzData upload")
-
-    data = DashboardData(
-        location=weather.location if weather else os.environ.get("WEATHER_LOCATION", ""),
-        weather=weather,
-        air=air,
+    tasks = values.get("tasks")
+    return DashboardData(
+        location=os.environ.get("WEATHER_LOCATION", ""),
+        weather=values.get("weather"),
+        air=values.get("air", AirQuality(None, None, {})),
         tasks=tuple(tasks) if tasks is not None else None,
+        cached=tuple(cached),
     )
+
+
+def generate_dashboard(state: LocalState, *, require_data: bool = False) -> tuple[Path, str]:
+    now = datetime.now(ZoneInfo(required_env("WEATHER_TIMEZONE")))
+    data = collect_data(now, state)
+    if require_data and not data.has_live_data():
+        raise NoDashboardData("No live data available, skipping EzData upload")
+
     task_font = os.environ.get("DASHBOARD_TASK_FONT")
     face = Path(task_font).expanduser().read_bytes() if task_font else None
     img = render_dashboard(data, now, task_face=face)
     img.save(OUT)
-    return OUT.resolve()
+    return OUT.resolve(), content_digest(img)
 
 
 def main() -> None:
@@ -553,6 +586,10 @@ def main() -> None:
         action="store_true",
         help="Upload the generated image to EzData.",
     )
+    parser.add_argument(
+        "--force-upload", action="store_true",
+        help="Publish even if the visible content is unchanged (implies --upload).",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -561,9 +598,18 @@ def main() -> None:
     )
 
     try:
-        image_path = generate_dashboard(require_data=args.upload)
+        load_dotenv()
+        directory = os.environ.get("DASHBOARD_CACHE_DIR", ".papercolor-cache")
+        state = LocalState(Path(directory).expanduser() if directory else None)
+        upload = args.upload or args.force_upload
+        image_path, digest = generate_dashboard(state, require_data=upload)
         logger.info("Dashboard generated: %s", image_path)
-        if args.upload:
+        if upload:
+            signature = fingerprint(required_env("TOKEN"), digest)
+            previous = state.read("upload").get("signature")
+            if not args.force_upload and previous == signature:
+                logger.info("Dashboard unchanged, skipping EzData upload")
+                return
             try:
                 result = upload_to_ezdata(image_path)
             except (
@@ -580,6 +626,7 @@ def main() -> None:
             code = result.get("code")
             msg = result.get("msg")
             if code == 200:
+                state.write("upload", {"signature": signature})
                 logger.info(
                     "Image uploaded to EzData (code=%s msg=%s)", code, msg
                 )

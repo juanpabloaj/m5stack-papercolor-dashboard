@@ -91,8 +91,10 @@ BATTERY_LOG=battery_log.csv
 BATTERY_CONNECT_TIMEOUT_SECONDS=3
 BATTERY_MAX_TIME_SECONDS=8
 HTTP_RETRIES=3
-HTTP_RETRY_DELAY_SECONDS=5
-HTTP_TIMEOUT_SECONDS=60
+HTTP_RETRY_DELAY_SECONDS=1
+HTTP_TIMEOUT_SECONDS=10
+DASHBOARD_TASK_FONT=
+DASHBOARD_CACHE_DIR=.papercolor-cache
 ```
 
 Do not commit `.env`.
@@ -139,16 +141,58 @@ uv run python generate_dashboard.py --upload
 ```
 
 Partial data is enough to publish, including a successful Todoist response
-with no pending tasks. If no source supplies displayable data, `--upload`
+with no pending tasks. If no source supplies fresh displayable data, `--upload`
 exits with status `3` before replacing the local PNG or contacting EzData.
 Without `--upload`, a local preview is still generated. Upload failures,
 including an EzData JSON response whose `code` is not `200`, exit with status `2`.
 
-Run the regression tests without credentials or network access:
+### Scheduled refreshes
+
+Weather, air quality and Todoist run concurrently. `HTTP_RETRIES` is the total
+number of attempts per request. Transient failures use exponential backoff
+with random jitter starting at `HTTP_RETRY_DELAY_SECONDS` (default 1 second)
+and capped at 30 seconds. A numeric `Retry-After` up to 30 seconds is honored.
+A longer or date-based delay ends the attempt sequence for this run.
+`HTTP_TIMEOUT_SECONDS` overrides the socket timeout for each request.
+Without an override, downloads use 10 seconds and uploads use 20 seconds.
+Existing `.env` values take precedence over these defaults.
+
+Each run requests fresh data first. A failed section can use a validated
+response from the same local day and the same provider settings. Cached
+sections are named in the header. Maximum ages are 60 minutes for weather,
+30 minutes for air quality and 10 minutes for Todoist. Future rain peaks
+and overdue labels are recalculated at render time. If every source fails,
+even a warm cache cannot trigger a publication.
+
+`--upload` skips an unchanged image for the same device. It compares the
+rendered pixels except for the update clock, so the displayed time records
+the last published change. Only a successful EzData response updates this
+record. Use `--force-upload` to republish after a reset or a manual image
+change. It still requires live data.
+
+The default `.papercolor-cache/` is ignored by Git. It contains local JSON
+files with weather data, task titles, due information and priority. Keep it
+private. Expiration limits reuse, not retention. Delete the directory to
+clear state, or set `DASHBOARD_CACHE_DIR=` to disable storage, fallback and
+deduplication. Keep any custom directory outside source control.
+
+### Offline checks
+
+After installing dependencies, run the regression tests without credentials or network access:
 
 ```sh
 uv run python -m unittest discover -s tests -v
 ```
+
+Render the synthetic layout fixture locally without using `.env` or the device:
+
+```sh
+PYTHONPATH=tests uv run python -c 'from test_rendering import sample, NOW
+from papercolor.rendering import render_dashboard
+render_dashboard(sample(), NOW).save("preview.png")'
+```
+
+### EzData response
 
 A successful response looks like:
 

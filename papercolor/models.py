@@ -51,3 +51,15 @@ class DashboardData:
     weather: Weather | None
     air: AirQuality
     tasks: tuple[TodoistTask, ...] | None
+    cached: tuple[str, ...] = ()
+
+    def has_live_data(self) -> bool:
+        """Cached sections can supplement, but never replace, a live update."""
+        return (
+            (self.weather is not None and "weather" not in self.cached)
+            or (self.tasks is not None and "tasks" not in self.cached)
+            or (
+                "air" not in self.cached
+                and (self.air.aqi is not None or self.air.pm25 is not None)
+            )
+        )

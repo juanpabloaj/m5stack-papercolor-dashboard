@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import date, datetime
 
 from PIL import Image, ImageDraw, ImageFont
@@ -460,7 +461,8 @@ def render_dashboard(
     draw_text_at_visible_top(
         draw, (22, header_text_top), date_text, date_size, EPD_WHITE, True
     )
-    draw_text_at_visible_top(draw, (24, 57), location + solar, 16, EPD_WHITE)
+    subtitle = "Cached: " + ", ".join(data.cached) if data.cached else location + solar
+    draw_text_at_visible_top(draw, (24, 57), subtitle, 16, EPD_WHITE)
     time_text = f"{now:%H:%M}"
     time_font = font(32)
     time_bbox = draw.textbbox((0, 0), time_text, font=time_font)
@@ -576,3 +578,10 @@ def render_dashboard(
             )
 
     return img
+
+
+def content_digest(image: Image.Image) -> str:
+    """Compare all visible pixels except the update time in the top right."""
+    copy = image.copy()
+    copy.paste(EPD_BLACK, (292, 0, 382, 50))
+    return hashlib.sha256(copy.tobytes()).hexdigest()

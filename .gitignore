@@ -1,3 +1,4 @@
+.papercolor-cache/
 *.png
 *.db
 .env
