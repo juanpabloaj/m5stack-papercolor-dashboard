@@ -101,10 +101,17 @@ curl -sS -X POST 'https://ezdata2.m5stack.com/api/v2/device/uploadDeviceFile' \
 ```
 
 The included `generate_dashboard.py` script creates a `400x600` dashboard PNG.
-It reads weather location settings from `.env`, fetches current weather plus
-today/tomorrow forecast from Open-Meteo, fetches current PM2.5 and 24-hour US AQI
-air-quality data plus hourly PM2.5 forecasts from Open-Meteo Air Quality, queries
-Todoist with `TODOIST_QUERY`, and renders active tasks due today or overdue.
+It reads location settings from `.env` and shows a three-day Open-Meteo forecast.
+Rain percentages are paired with the first hour of peak probability. Today
+includes only remaining hourly samples and shows `--` if none are available.
+Future days can fall back to a daily maximum without an hour.
+
+The air card uses the consolidated Open-Meteo US AQI for its
+[category](https://www.airnow.gov/aqi/aqi-basics/) and panel color. PM2.5
+concentration is shown separately in µg/m³ (rendered as `ug/m3`). Forecast
+rows still show hourly PM2.5 ranges and peak times.
+
+The script queries Todoist with `TODOIST_QUERY` for tasks due today or overdue.
 Tasks are sorted by due time/date, overdue tasks are marked in red with `!`, and
 hidden overflow is summarized as `+N more`.
 
@@ -116,6 +123,18 @@ To generate and upload the image to EzData in one step:
 
 ```sh
 uv run python generate_dashboard.py --upload
+```
+
+Partial data is enough to publish, including a successful Todoist response
+with no pending tasks. If no source supplies displayable data, `--upload`
+exits with status `3` before replacing the local PNG or contacting EzData.
+Without `--upload`, a local preview is still generated. Upload failures,
+including an EzData JSON response whose `code` is not `200`, exit with status `2`.
+
+Run the regression tests without credentials or network access:
+
+```sh
+uv run python -m unittest discover -s tests -v
 ```
 
 A successful response looks like:

@@ -45,6 +45,10 @@ class MissingConfig(Exception):
     """Raised when a required environment variable is absent."""
 
 
+class NoDashboardData(Exception):
+    """No provider returned anything that can be displayed."""
+
+
 @dataclass(frozen=True)
 class DayWeather:
     day: date
@@ -75,7 +79,6 @@ class DayAir:
 @dataclass(frozen=True)
 class AirQuality:
     aqi: int | None
-    label: str
     pm25: float | None
     days: dict[date, DayAir]
 
@@ -217,20 +220,14 @@ def rain_probability_summary(
     buckets = _bucket_hourly_by_day(hourly, "precipitation_probability", now)
 
     summary: dict[date, tuple[int, str | None]] = {}
-    for day, raw_points in buckets.items():
-        day_points = [(dt, round(value)) for dt, value in raw_points]
-        if not day_points:
-            summary[day] = (0, None)
+    for day, points in buckets.items():
+        if not points:
             continue
-
-        max_probability = max(value for _, value in day_points)
-        first_rain = next(
-            (dt for dt, value in day_points if value > 0),
-            None,
-        )
+        peak_time, value = max(points, key=lambda point: point[1])
+        probability = round(value)
         summary[day] = (
-            max_probability,
-            first_rain.strftime("%Hh") if first_rain else None,
+            probability,
+            peak_time.strftime("%Hh") if probability else None,
         )
 
     return summary
@@ -284,9 +281,10 @@ def fetch_weather(now: datetime | None = None) -> Weather:
     days: list[DayWeather] = []
     for index in range(min(FORECAST_DAYS, len(daily_dates))):
         day = date.fromisoformat(daily_dates[index])
-        rain_prob, rain_hour = rain_summary.get(
-            day, (daily_rain_probability(daily, index), None)
-        )
+        rain_prob, rain_hour = rain_summary.get(day, (None, None))
+        # Today's full-day maximum may refer to rain that already passed.
+        if rain_prob is None and day > now.date():
+            rain_prob = daily_rain_probability(daily, index)
         days.append(
             DayWeather(
                 day=day,
@@ -374,30 +372,21 @@ def request_json(
     )
 
 
-def pm25_label(pm25: float | None) -> str:
-    if pm25 is None:
-        return "--"
-    if pm25 <= 12:
-        return "Good"
-    if pm25 <= 35.4:
-        return "Moderate"
-    if pm25 <= 55.4:
-        return "U. sensitive groups"
-    if pm25 <= 150.4:
-        return "Unhealthy"
-    if pm25 <= 250.4:
-        return "Very unhealthy"
-    return "Hazardous"
-
-
-def pm25_style(pm25: float | None) -> tuple[str, str, str]:
-    if pm25 is None or pm25 <= 12:
-        return EPD_WHITE, EPD_BLUE, EPD_BLACK
-    if pm25 <= 35.4:
-        return EPD_WHITE, EPD_BLACK, EPD_BLACK
-    if pm25 <= 55.4:
-        return EPD_YELLOW, EPD_BLACK, EPD_BLACK
-    return EPD_RED, EPD_WHITE, EPD_WHITE
+def aqi_style(aqi: int | None) -> tuple[str, str, str]:
+    """US AQI category, card fill and text color in the panel's palette."""
+    if aqi is None:
+        return "--", EPD_WHITE, EPD_BLACK
+    if aqi <= 50:
+        return "Good", EPD_GREEN, EPD_WHITE
+    if aqi <= 100:
+        return "Moderate", EPD_YELLOW, EPD_BLACK
+    if aqi <= 150:
+        return "U. sensitive groups", EPD_WHITE, EPD_RED
+    if aqi <= 200:
+        return "Unhealthy", EPD_RED, EPD_WHITE
+    if aqi <= 300:
+        return "Very unhealthy", EPD_RED, EPD_WHITE
+    return "Hazardous", EPD_BLACK, EPD_WHITE
 
 
 RAIN_CHIP_THRESHOLD = 50
@@ -431,7 +420,7 @@ def temp_style(temp_c: int | None) -> tuple[str, str]:
 def pm_chip_style(value: float | None) -> tuple[str, str | None]:
     """Return (text_color, fill) for a PM2.5 value drawn as an inline chip.
 
-    Mirrors pm25_style's health bands but only highlights the unhealthy end:
+    Highlight forecast concentrations independently of the current US AQI:
     no fill <=35.4, yellow <=55.4, red above.
     """
     if value is None or value <= 35.4:
@@ -472,7 +461,6 @@ def fetch_air_quality(now: datetime | None = None) -> AirQuality:
     }
     return AirQuality(
         aqi=rounded_aqi,
-        label=pm25_label(pm25),
         pm25=pm25,
         days=days,
     )
@@ -560,7 +548,9 @@ def fetch_todoist_tasks(now: datetime) -> list[TodoistTask]:
     )
 
     tasks: list[TodoistTask] = []
-    for item in data.get("results", []):
+    if not isinstance(data.get("results"), list):
+        raise ValueError("Missing or invalid Todoist results")
+    for item in data["results"]:
         due = item.get("due") or {}
         parsed_due = parse_todoist_due(due, now)
         if parsed_due is None:
@@ -984,7 +974,7 @@ def display_date(now: datetime) -> str:
     return f"{weekdays[now.weekday()]} {now.day} {months[now.month - 1]}"
 
 
-def generate_dashboard() -> Path:
+def generate_dashboard(*, require_data: bool = False) -> Path:
     load_dotenv()
     timezone = required_env("WEATHER_TIMEZONE")
     now = datetime.now(ZoneInfo(timezone))
@@ -999,13 +989,24 @@ def generate_dashboard() -> Path:
         air = fetch_air_quality(now)
     except Exception as exc:
         logger.warning("Could not fetch air quality: %s", exc)
-        air = AirQuality(aqi=None, label="--", pm25=None, days={})
+        air = AirQuality(aqi=None, pm25=None, days={})
 
     try:
         tasks: list[TodoistTask] | None = fetch_todoist_tasks(now)
     except Exception as exc:
         logger.warning("Could not fetch Todoist tasks: %s", exc)
         tasks = None
+
+    # An empty task list is a valid update. Hourly air data alone is invisible
+    # without weather rows, so only count the current readings here.
+    if (
+        require_data
+        and weather is None
+        and air.aqi is None
+        and air.pm25 is None
+        and tasks is None
+    ):
+        raise NoDashboardData("No data available, skipping EzData upload")
 
     img = Image.new("RGB", (WIDTH, HEIGHT), EPD_WHITE)
     draw = ImageDraw.Draw(img)
@@ -1021,7 +1022,7 @@ def generate_dashboard() -> Path:
     blue = EPD_BLUE
     yellow = EPD_YELLOW
     line = EPD_BLACK   # thin black card borders read crisp on the panel
-    air_fill, air_text, air_subtext = pm25_style(air.pm25)
+    air_label, air_fill, air_text = aqi_style(air.aqi)
 
     draw.rectangle((0, 0, WIDTH, HEIGHT), fill=EPD_WHITE)
     draw.rectangle((0, 0, WIDTH, 82), fill=ink)
@@ -1089,21 +1090,21 @@ def generate_dashboard() -> Path:
         [
             (
                 f"AQI {air.aqi}" if air.aqi is not None else "AQI --",
-                14,
-                air_text,
-                True,
-            ),
-            (
-                (
-                    f"PM2.5 {round(air.pm25)}"
-                    if air.pm25 is not None
-                    else "PM2.5 --"
-                ),
                 24,
                 air_text,
                 True,
             ),
-            (air.label, 14, air_subtext, False),
+            (air_label, 14, air_text, False),
+            (
+                (
+                    f"PM2.5 {round(air.pm25)} ug/m3"
+                    if air.pm25 is not None
+                    else "PM2.5 --"
+                ),
+                14,
+                air_text,
+                False,
+            ),
         ],
         gap=7,
     )
@@ -1187,7 +1188,7 @@ def main() -> None:
     )
 
     try:
-        image_path = generate_dashboard()
+        image_path = generate_dashboard(require_data=args.upload)
         logger.info("Dashboard generated: %s", image_path)
         if args.upload:
             try:
@@ -1200,6 +1201,9 @@ def main() -> None:
             ) as exc:
                 logger.error("Could not upload image to EzData: %s", exc)
                 raise SystemExit(2) from exc
+            if not isinstance(result, dict):
+                logger.error("Invalid EzData upload response")
+                raise SystemExit(2)
             code = result.get("code")
             msg = result.get("msg")
             if code == 200:
@@ -1210,6 +1214,10 @@ def main() -> None:
                 logger.error(
                     "EzData rejected the upload (code=%s msg=%s)", code, msg
                 )
+                raise SystemExit(2)
+    except NoDashboardData as exc:
+        logger.error("%s", exc)
+        raise SystemExit(3) from exc
     except MissingConfig as exc:
         raise SystemExit(str(exc))
 
