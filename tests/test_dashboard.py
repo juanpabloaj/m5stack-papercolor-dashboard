@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from PIL import Image
 
 import generate_dashboard as dashboard
+from papercolor import rendering
 
 
 NOW = datetime(2026, 12, 24, 13, 30, tzinfo=ZoneInfo("America/Santiago"))
@@ -48,11 +49,7 @@ class RainTests(unittest.TestCase):
                 "precipitation_probability_max": [90, 60],
             },
         }
-        with (
-            patch.object(dashboard, "required_env", return_value="test"),
-            patch.object(dashboard, "request_json", return_value=response),
-        ):
-            today, tomorrow = dashboard.fetch_weather(NOW).days
+        today, tomorrow = dashboard.parse_weather(response, NOW, "test").days
         self.assertIsNone(today.rain_prob)
         self.assertEqual((tomorrow.rain_prob, tomorrow.rain_hour), (60, None))
 
@@ -66,7 +63,7 @@ class AirQualityTests(unittest.TestCase):
             (201, "Very unhealthy"), (300, "Very unhealthy"), (301, "Hazardous"),
         ]:
             with self.subTest(aqi=value):
-                self.assertEqual(dashboard.aqi_style(value)[0], expected)
+                self.assertEqual(rendering.aqi_style(value)[0], expected)
 
 
 class UploadTests(unittest.TestCase):
@@ -78,10 +75,12 @@ class UploadTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "WEATHER_TIMEZONE": "America/Santiago",
             "WEATHER_LAT": "0", "WEATHER_LON": "0", "WEATHER_LOCATION": "test",
-            "TODOIST_API_TOKEN": "test",
+            "TODOIST_API_TOKEN": "test", "TOKEN": "fake",
+            "DASHBOARD_CACHE_DIR": str(Path(tmp) / "cache"),
         }, clear=True))
         self.enterContext(patch.object(sys, "argv", ["dashboard", "--upload"]))
         self.enterContext(patch.object(dashboard, "logger"))
+        self.enterContext(patch("papercolor.cache.logger"))
         self.request = self.enterContext(patch.object(dashboard, "request_json"))
         self.upload = self.enterContext(patch.object(
             dashboard, "upload_to_ezdata", return_value={"code": 200}
@@ -104,20 +103,20 @@ class UploadTests(unittest.TestCase):
         self.upload.assert_not_called()
 
     def test_empty_task_list_is_a_valid_update(self):
-        self.request.side_effect = [TimeoutError(), TimeoutError(), {"results": []}]
+        self.request.return_value = {"results": []}
         dashboard.main()
         self.upload.assert_called_once_with(self.output.resolve())
 
     def test_high_aqi_low_pm25_renders_unhealthy_card(self):
         air = {"current": {"us_aqi": 160, "pm2_5": 8}}
-        self.request.side_effect = [TimeoutError(), air, TimeoutError()]
+        self.request.return_value = air
         with patch.object(
-            dashboard, "draw_centered_stack", wraps=dashboard.draw_centered_stack
+            rendering, "draw_centered_stack", wraps=rendering.draw_centered_stack
         ) as draw:
             dashboard.main()
         lines = draw.call_args.args[2]
         self.assertEqual(
-            [line[0] for line in lines], ["AQI 160", "Unhealthy", "PM2.5 8 ug/m3"]
+            [line[0] for line in lines], ["AQI 160", "Unhealthy", "PM2.5 8 µg/m³"]
         )
         with Image.open(self.output) as image:
             self.assertEqual(image.size, (400, 600))
@@ -127,13 +126,41 @@ class UploadTests(unittest.TestCase):
     def test_rejection_and_invalid_response_exit_with_two(self):
         for response in [{"code": 400}, {}, None, TimeoutError()]:
             with self.subTest(response=response):
-                self.request.side_effect = [
-                    TimeoutError(), TimeoutError(), {"results": []}
-                ]
+                self.request.return_value = {"results": []}
                 self.upload.side_effect = [response]
                 with self.assertRaises(SystemExit) as error:
                     dashboard.main()
                 self.assertEqual(error.exception.code, 2)
+
+    def test_skip_only_after_success_and_force_republish(self):
+        self.request.return_value = {"results": []}
+        self.upload.side_effect = [{"code": 500}, {"code": 200}, {"code": 200}]
+        with self.assertRaises(SystemExit):
+            dashboard.main()
+        dashboard.main()
+        dashboard.main()
+        self.assertEqual(self.upload.call_count, 2)
+        with patch.object(sys, "argv", ["dashboard", "--force-upload"]):
+            dashboard.main()
+        self.assertEqual(self.upload.call_count, 3)
+
+    def test_cache_alone_cannot_replace_the_previous_upload(self):
+        self.request.return_value = {"results": []}
+        dashboard.main()
+        previous = self.output.read_bytes()
+        self.request.side_effect = TimeoutError()
+        with self.assertRaises(SystemExit) as error:
+            dashboard.main()
+        self.assertEqual(error.exception.code, 3)
+        self.assertEqual(self.output.read_bytes(), previous)
+        self.upload.assert_called_once()
+
+    def test_device_change_requires_a_new_upload(self):
+        self.request.return_value = {"results": []}
+        dashboard.main()
+        os.environ["TOKEN"] = "other-device"
+        dashboard.main()
+        self.assertEqual(self.upload.call_count, 2)
 
     def test_preview_is_still_available_without_data(self):
         self.request.side_effect = TimeoutError()
@@ -141,3 +168,8 @@ class UploadTests(unittest.TestCase):
             dashboard.main()
         self.assertTrue(self.output.is_file())
         self.upload.assert_not_called()
+
+
+class TaskContentTests(unittest.TestCase):
+    def test_unicode_is_normalized_without_transliteration(self):
+        self.assertEqual(dashboard.display_safe("  Cafe\u0301\nmañana  薬局 "), "Café mañana 薬局")
