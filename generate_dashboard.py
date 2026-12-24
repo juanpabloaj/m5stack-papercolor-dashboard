@@ -17,6 +17,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from papercolor.cache import LocalState, fingerprint
+from papercolor.light import next_window
 from papercolor.models import (
     AirQuality, DashboardData, DayAir, DayWeather, TodoistTask, Weather,
 )
@@ -102,11 +103,15 @@ def next_solar_event(
 ) -> tuple[str | None, str | None]:
     events: list[tuple[datetime, str]] = []
     for raw_time in daily.get("sunrise") or []:
+        if not raw_time:
+            continue
         parsed = datetime.fromisoformat(raw_time)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=now.tzinfo)
         events.append((parsed, "sunrise"))
     for raw_time in daily.get("sunset") or []:
+        if not raw_time:
+            continue
         parsed = datetime.fromisoformat(raw_time)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=now.tzinfo)
@@ -214,11 +219,13 @@ def fetch_weather(now: datetime, state: LocalState) -> tuple[Weather, bool]:
     return state.resolve(
         "weather", now, 60, fingerprint(params, now.date().isoformat()),
         lambda: request_json("https://api.open-meteo.com/v1/forecast", params=params),
-        lambda data: parse_weather(data, now, location),
+        lambda data: parse_weather(data, now, location, float(lat)),
     )
 
 
-def parse_weather(data: dict, now: datetime, location: str) -> Weather:
+def parse_weather(
+    data: dict, now: datetime, location: str, latitude: float | None = None
+) -> Weather:
     current = data["current"]
     daily = data["daily"]
     rain_summary = rain_probability_summary(data.get("hourly", {}), now)
@@ -248,6 +255,7 @@ def parse_weather(data: dict, now: datetime, location: str) -> Weather:
         days=tuple(days),
         next_solar_time=next_solar_time,
         next_solar_label=next_solar_label,
+        light=next_window(daily, now, latitude) if latitude is not None else None,
     )
 
 
@@ -441,22 +449,31 @@ def fetch_todoist_tasks(
     }
 
     def request_tasks() -> dict:
-        data = request_json(
-            "https://api.todoist.com/api/v1/tasks/filter", token=token, params=params
-        )
-        if not isinstance(data.get("results"), list):
-            raise ValueError("Missing or invalid Todoist results")
-        # Avoid storing descriptions, URLs or unrelated task metadata.
-        return {
-            "results": [
+        # The title needs the full filtered count, not just the first page.
+        results = []
+        seen = set()
+        page = params
+        while True:
+            data = request_json(
+                "https://api.todoist.com/api/v1/tasks/filter", token=token, params=page
+            )
+            if not isinstance(data.get("results"), list):
+                raise ValueError("Missing or invalid Todoist results")
+            results.extend(
                 {k: task[k] for k in ("content", "due", "priority") if k in task}
                 for task in data["results"]
-            ]
-        }
+            )
+            cursor = data.get("next_cursor")
+            if not cursor:
+                return {"results": results}
+            if cursor in seen:
+                raise ValueError("Repeated Todoist cursor")
+            seen.add(cursor)
+            page = {**params, "cursor": cursor}
 
     return state.resolve(
         "tasks", now, 10,
-        fingerprint(token, params, str(now.tzinfo), now.date().isoformat()),
+        fingerprint("all-pages", token, params, str(now.tzinfo), now.date().isoformat()),
         request_tasks, lambda data: parse_todoist_tasks(data, now),
     )
 

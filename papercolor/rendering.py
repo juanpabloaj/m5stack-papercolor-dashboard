@@ -5,7 +5,8 @@ from datetime import date, datetime
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .models import AirQuality, DashboardData, Weather
+from .light import LightWindow
+from .models import AirQuality, DashboardData, TodoistTask, Weather
 from .typography import BUNDLED, ellipsize, font, task_lines, width
 
 WIDTH = 400
@@ -373,11 +374,60 @@ def draw_forecast_rows(
     return top + row_height * len(weather.days)
 
 
-def draw_section(
-    draw: ImageDraw.ImageDraw, y: int, title: str, color: str
+def draw_light_bar(draw: ImageDraw.ImageDraw, window: LightWindow, now: datetime) -> None:
+    """Equal-width labels in chronological order, with the current phase marked."""
+    phases = [("Blue", EPD_BLUE, EPD_WHITE), ("Golden", EPD_YELLOW, EPD_BLACK)]
+    if not window.rising:
+        phases.reverse()
+    bounds = (window.start, window.change, window.end)
+    for i, (label, background, ink) in enumerate(phases):
+        left = i * (WIDTH // 2)
+        start, end = bounds[i:i + 2]
+        draw.rectangle((left, 69, left + WIDTH // 2 - 1, 99), fill=background)
+        active = start.timestamp() <= now.timestamp() < end.timestamp()
+        text = f"{label}  {start:%H:%M}–{end:%H:%M}"
+        size = 17
+        while width(text, font(size)) > 175:
+            size -= 1
+        x = left + (WIDTH // 2 - width(text, font(size))) // 2
+        draw_text_at_visible_top(draw, (x, 78), text, size, ink, True)
+        if active:
+            draw.polygon([(x - 11, 79), (x - 11, 90), (x - 4, 84)], fill=ink)
+
+
+def task_layout(
+    tasks: tuple[TodoistTask, ...], face: bytes, top: int
+) -> list[tuple[int, TodoistTask, list[str]]]:
+    """Measure once, using the same rows for the header count and the body."""
+    rows = []
+    for task in tasks:
+        lines = task_lines(task.content, face)
+        height = 50 if len(lines) > 1 else 29
+        if top + height > 584:
+            break
+        rows.append((top, task, lines))
+        top += height
+    return rows
+
+
+def task_heading(total: int | None, visible: int) -> str:
+    if total is None:
+        return "TASKS"
+    hidden = total - visible
+    prefix = f"{hidden} hidden · " if hidden > 0 else ""
+    return f"TASKS — {prefix}{total} pending"
+
+
+def draw_task_header(
+    draw: ImageDraw.ImageDraw, y: int, total: int | None, visible: int
 ) -> None:
+    color = EPD_RED if total else EPD_BLUE
     draw.rounded_rectangle((18, y, WIDTH - 18, y + 30), radius=6, fill=color)
-    draw_text(draw, (30, y + 5), title.upper(), 16, EPD_WHITE, True)
+    title = task_heading(total, visible)
+    size = 19
+    while width(title, font(size)) + 1 > WIDTH - 60:
+        size -= 1
+    draw_text_at_visible_top(draw, (30, y + 6), title, size, EPD_WHITE, True)
 
 
 def display_date(now: datetime) -> tuple[str, int]:
@@ -441,28 +491,41 @@ def render_dashboard(
     muted = EPD_BLACK  # no native gray; hierarchy comes from size/weight
     red = EPD_RED
     green = EPD_GREEN
-    blue = EPD_BLUE
     yellow = EPD_YELLOW
     line = EPD_BLACK   # thin black card borders read crisp on the panel
     air_label, air_fill, air_text = aqi_style(air.aqi)
 
     draw.rectangle((0, 0, WIDTH, HEIGHT), fill=EPD_WHITE)
+    window = weather.light if weather else None
     draw.rectangle((0, 0, WIDTH, 82), fill=ink)
-    draw.rectangle((0, 82, WIDTH, 94), fill=yellow)
-
-    solar = (
-        f"  |  {weather.next_solar_label} {weather.next_solar_time}"
-        if weather and weather.next_solar_time and weather.next_solar_label
-        else ""
-    )
-    location = ellipsize(data.location, font(16), 256 - width(solar, font(16)))
+    solar = ""
+    if window:
+        draw_light_bar(draw, window, now)
+        day = ""
+        if window.event.date() > now.date():
+            day = WEEKDAY_ABBR[window.event.weekday()] + " "
+        event = "sunrise" if window.rising else "sunset"
+        solar = f"  |  {day}{event} {window.event:%H:%M}"
+    else:
+        draw.rectangle((0, 82, WIDTH, 94), fill=yellow)
+        if weather and weather.next_solar_time and weather.next_solar_label:
+            solar = f"  |  {weather.next_solar_label} {weather.next_solar_time}"
+    place = data.location
+    if data.cached:
+        place = "Cached: " + ", ".join(data.cached)
+    subtitle_size = 16
+    while subtitle_size > 13 and width(place + solar, font(subtitle_size)) > 258:
+        subtitle_size -= 1
+    face = font(subtitle_size)
+    subtitle = ellipsize(place, face, 258 - width(solar, face)) + solar
     date_text, date_size = display_date(now)
-    header_text_top = 17
+    header_text_top = 10 if window else 17
     draw_text_at_visible_top(
         draw, (22, header_text_top), date_text, date_size, EPD_WHITE, True
     )
-    subtitle = "Cached: " + ", ".join(data.cached) if data.cached else location + solar
-    draw_text_at_visible_top(draw, (24, 57), subtitle, 16, EPD_WHITE)
+    draw_text_at_visible_top(
+        draw, (24, 46 if window else 57), subtitle, subtitle_size, EPD_WHITE
+    )
     time_text = f"{now:%H:%M}"
     time_font = font(32)
     time_bbox = draw.textbbox((0, 0), time_text, font=time_font)
@@ -476,7 +539,7 @@ def render_dashboard(
         EPD_WHITE,
         True,
     )
-    centered_text_at_y(draw, 294, 382, 50, "updated", 16, EPD_WHITE)
+    centered_text_at_y(draw, 294, 382, 39 if window else 50, "updated", 16, EPD_WHITE)
 
     current_card = (18, 108, 191, 198)
     air_card = (209, 108, 382, 198)
@@ -526,25 +589,14 @@ def render_dashboard(
     draw_forecast_rows(draw, 202, weather, air)
 
     y = 300
-    draw_section(draw, y, "Tasks", red if tasks else blue)
+    rows = task_layout(tasks or (), task_face, y + 42)
+    draw_task_header(draw, y, len(tasks) if tasks is not None else None, len(rows))
     if tasks is None:
         draw_text(draw, (28, y + 44), "Tasks n/a", 20, muted, True)
     elif not tasks:
         draw_text(draw, (28, y + 44), "No pending tasks", 20, green, True)
     else:
-        task_y = y + 42
-        shown_count = 0
-        hidden_count = 0
-        for task_index, task in enumerate(tasks):
-            lines = task_lines(task.content, task_face)
-            task_height = 50 if len(lines) > 1 else 29
-            remaining_after_task = len(tasks) - task_index - 1
-            needs_more_line = remaining_after_task > 0
-            reserved_more = 28 if needs_more_line else 0
-            if task_y + task_height + reserved_more > 584:
-                hidden_count = len(tasks) - shown_count
-                break
-
+        for task_y, task, lines in rows:
             priority_color = red if task.overdue or task.priority >= 4 else ink
             marker = "!" if task.overdue else "-"
             marker_color = red if task.overdue else muted
@@ -564,18 +616,6 @@ def render_dashboard(
             )
             if len(lines) > 1:
                 draw_task_line(draw, 56, task_y + 28, lines[1], font(17, task_face), muted)
-            task_y += task_height
-            shown_count += 1
-
-        if hidden_count > 0 and task_y <= 574:
-            draw_text(
-                draw,
-                (56, task_y + 2),
-                f"+{hidden_count} more",
-                17,
-                muted,
-                True,
-            )
 
     return img
 

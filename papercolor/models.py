@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from datetime import date, datetime
 
+from .light import LightWindow
+
 
 @dataclass(frozen=True)
 class DayWeather:
@@ -20,6 +22,7 @@ class Weather:
     days: tuple[DayWeather, ...]
     next_solar_time: str | None
     next_solar_label: str | None
+    light: LightWindow | None = None
 
 
 @dataclass(frozen=True)
