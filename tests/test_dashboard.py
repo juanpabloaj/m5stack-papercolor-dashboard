@@ -118,7 +118,7 @@ class UploadTests(unittest.TestCase):
             dashboard.main()
         lines = draw.call_args.args[2]
         self.assertEqual(
-            [line[0] for line in lines], ["AQI 160", "Unhealthy", "PM2.5 8 ug/m3"]
+            [line[0] for line in lines], ["AQI 160", "Unhealthy", "PM2.5 8 µg/m³"]
         )
         with Image.open(self.output) as image:
             self.assertEqual(image.size, (400, 600))
@@ -142,3 +142,8 @@ class UploadTests(unittest.TestCase):
             dashboard.main()
         self.assertTrue(self.output.is_file())
         self.upload.assert_not_called()
+
+
+class TaskContentTests(unittest.TestCase):
+    def test_unicode_is_normalized_without_transliteration(self):
+        self.assertEqual(dashboard.display_safe("  Cafe\u0301\nmañana  薬局 "), "Café mañana 薬局")

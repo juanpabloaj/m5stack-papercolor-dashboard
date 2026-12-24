@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import textwrap
 from datetime import date, datetime
-from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageFont
 
 from .models import AirQuality, DashboardData, Weather
+from .typography import BUNDLED, ellipsize, font, task_lines, width
 
 WIDTH = 400
 HEIGHT = 600
@@ -85,14 +84,6 @@ def pm_chip_style(value: float | None) -> tuple[str, str | None]:
     return EPD_WHITE, EPD_RED
 
 
-@lru_cache(maxsize=None)
-def font(size: int) -> ImageFont.ImageFont:
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
-
-
 def draw_text(
     draw: ImageDraw.ImageDraw,
     xy: tuple[int, int],
@@ -104,21 +95,6 @@ def draw_text(
     draw.text(xy, text, fill=color, font=font(size))
     if bold:
         draw.text((xy[0] + 1, xy[1]), text, fill=color, font=font(size))
-
-
-def fitted_text_size(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    *,
-    max_width: int,
-    preferred_size: int,
-    min_size: int,
-) -> int:
-    for size in range(preferred_size, min_size - 1, -1):
-        bbox = draw.textbbox((0, 0), text, font=font(size))
-        if bbox[2] - bbox[0] <= max_width:
-            return size
-    return min_size
 
 
 def draw_text_at_visible_top(
@@ -403,17 +379,7 @@ def draw_section(
     draw_text(draw, (30, y + 5), title.upper(), 16, EPD_WHITE, True)
 
 
-def clipped_task(text: str, width: int = 26) -> list[str]:
-    return textwrap.wrap(
-        text,
-        width=width,
-        break_long_words=False,
-        max_lines=2,
-        placeholder="...",
-    ) or [""]
-
-
-def display_date(now: datetime) -> str:
+def display_date(now: datetime) -> tuple[str, int]:
     weekdays = [
         "Monday",
         "Tuesday",
@@ -437,12 +403,32 @@ def display_date(now: datetime) -> str:
         "November",
         "December",
     ]
-    return f"{weekdays[now.weekday()]} {now.day} {months[now.month - 1]}"
+    weekday, month = weekdays[now.weekday()], months[now.month - 1]
+    for day, name in ((weekday, month), (weekday[:3], month), (weekday[:3], month[:3])):
+        text = f"{day} {now.day} {name}"
+        for size in range(32, 24, -1):
+            if width(text, font(size)) + 1 <= 258:
+                return text, size
+    return ellipsize(text, font(25), 257), 25
 
 
-def render_dashboard(data: DashboardData, now: datetime) -> Image.Image:
+def draw_task_line(
+    draw: ImageDraw.ImageDraw, x: int, y: int, text: str,
+    f: ImageFont.FreeTypeFont, color: str, bold: bool = False,
+) -> None:
+    # Align the ink bounds, including fonts with negative side bearings.
+    left, top, _, _ = f.getbbox(text, mode="1")
+    draw.text((x - left, y - top), text, font=f, fill=color)
+    if bold:
+        draw.text((x - left + 1, y - top), text, font=f, fill=color)
+
+
+def render_dashboard(
+    data: DashboardData, now: datetime, *, task_face: bytes | None = None
+) -> Image.Image:
     """Render a snapshot with an explicit local timestamp, without fetching or saving."""
     weather, air, tasks = data.weather, data.air, data.tasks
+    task_face = task_face or BUNDLED
     img = Image.new("RGB", (WIDTH, HEIGHT), EPD_WHITE)
     draw = ImageDraw.Draw(img)
     # Render text without antialiasing so glyph pixels are exact palette inks.
@@ -463,25 +449,18 @@ def render_dashboard(data: DashboardData, now: datetime) -> Image.Image:
     draw.rectangle((0, 0, WIDTH, 82), fill=ink)
     draw.rectangle((0, 82, WIDTH, 94), fill=yellow)
 
-    location = data.location
-    solar_text = (
-        f"{weather.next_solar_label} {weather.next_solar_time}"
+    solar = (
+        f"  |  {weather.next_solar_label} {weather.next_solar_time}"
         if weather and weather.next_solar_time and weather.next_solar_label
-        else f"updated {now:%H:%M}"
+        else ""
     )
-    date_text = display_date(now)
-    date_size = fitted_text_size(
-        draw,
-        date_text,
-        max_width=258,
-        preferred_size=32,
-        min_size=25,
-    )
-    header_text_top = 23
+    location = ellipsize(data.location, font(16), 256 - width(solar, font(16)))
+    date_text, date_size = display_date(now)
+    header_text_top = 17
     draw_text_at_visible_top(
         draw, (22, header_text_top), date_text, date_size, EPD_WHITE, True
     )
-    draw_text(draw, (24, 54), f"{location}  |  {solar_text}", 17, EPD_WHITE)
+    draw_text_at_visible_top(draw, (24, 57), location + solar, 16, EPD_WHITE)
     time_text = f"{now:%H:%M}"
     time_font = font(32)
     time_bbox = draw.textbbox((0, 0), time_text, font=time_font)
@@ -495,7 +474,7 @@ def render_dashboard(data: DashboardData, now: datetime) -> Image.Image:
         EPD_WHITE,
         True,
     )
-    centered_text_at_y(draw, 294, 382, 54, "updated", 17, EPD_WHITE)
+    centered_text_at_y(draw, 294, 382, 50, "updated", 16, EPD_WHITE)
 
     current_card = (18, 108, 191, 198)
     air_card = (209, 108, 382, 198)
@@ -530,7 +509,7 @@ def render_dashboard(data: DashboardData, now: datetime) -> Image.Image:
             (air_label, 14, air_text, False),
             (
                 (
-                    f"PM2.5 {round(air.pm25)} ug/m3"
+                    f"PM2.5 {round(air.pm25)} µg/m³"
                     if air.pm25 is not None
                     else "PM2.5 --"
                 ),
@@ -555,8 +534,8 @@ def render_dashboard(data: DashboardData, now: datetime) -> Image.Image:
         shown_count = 0
         hidden_count = 0
         for task_index, task in enumerate(tasks):
-            lines = clipped_task(task.content)
-            task_height = 44 if len(lines) > 1 else 29
+            lines = task_lines(task.content, task_face)
+            task_height = 50 if len(lines) > 1 else 29
             remaining_after_task = len(tasks) - task_index - 1
             needs_more_line = remaining_after_task > 0
             reserved_more = 28 if needs_more_line else 0
@@ -568,13 +547,9 @@ def render_dashboard(data: DashboardData, now: datetime) -> Image.Image:
             marker = "!" if task.overdue else "-"
             marker_color = red if task.overdue else muted
             draw_text(draw, (28, task_y), marker, 20, marker_color, True)
-            draw_text(
-                draw,
-                (56, task_y),
-                lines[0],
-                20,
-                priority_color,
-                task.priority >= 4,
+            draw_task_line(
+                draw, 56, task_y + 4, lines[0], font(20, task_face),
+                priority_color, task.priority >= 4,
             )
             label_color = red if task.overdue else muted
             draw_text(
@@ -586,7 +561,7 @@ def render_dashboard(data: DashboardData, now: datetime) -> Image.Image:
                 task.overdue,
             )
             if len(lines) > 1:
-                draw_text(draw, (56, task_y + 22), lines[1], 17, muted)
+                draw_task_line(draw, 56, task_y + 28, lines[1], font(17, task_face), muted)
             task_y += task_height
             shown_count += 1
 

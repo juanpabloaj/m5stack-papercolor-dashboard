@@ -61,9 +61,7 @@ def http_timeout_seconds(default: int = 20) -> int:
 
 
 def display_safe(text: str) -> str:
-    normalized = unicodedata.normalize("NFKD", text)
-    ascii_text = normalized.encode("ascii", "ignore").decode("ascii")
-    return " ".join(ascii_text.split())
+    return " ".join(unicodedata.normalize("NFC", text).split())
 
 
 def weather_label(code: int) -> str:
@@ -539,7 +537,9 @@ def generate_dashboard(*, require_data: bool = False) -> Path:
         air=air,
         tasks=tuple(tasks) if tasks is not None else None,
     )
-    img = render_dashboard(data, now)
+    task_font = os.environ.get("DASHBOARD_TASK_FONT")
+    face = Path(task_font).expanduser().read_bytes() if task_font else None
+    img = render_dashboard(data, now, task_face=face)
     img.save(OUT)
     return OUT.resolve()
 

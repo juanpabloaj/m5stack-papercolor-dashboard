@@ -45,6 +45,19 @@ the `EPD_*` constants and uses them exclusively, and it sets `draw.fontmode =
 off-palette tones the firmware would otherwise dither, the grain most visible as
 white text on the blue fills).
 
+## Rendering and fonts
+
+`papercolor.rendering.render_dashboard(data, now)` returns a Pillow image from
+a `DashboardData` snapshot and a timezone-aware local time. It does not load
+configuration, contact services or save the PNG. The CLI handles those steps.
+
+The bundled [Papercolor Sans](papercolor/fonts/OFL.txt) is a renamed subset
+of Noto Sans Regular with Latin, Greek and Cyrillic glyphs. Task titles keep
+their Unicode text. For other scripts set `DASHBOARD_TASK_FONT` to a local
+TrueType/OpenType font with the needed glyphs, e.g. Noto Sans CJK for Japanese.
+The renderer measures each line in pixels, uses up to two lines and abbreviates
+long dates to leave room for the clock.
+
 ## EzData Image Upload
 
 The EzData2 HTTP file upload endpoint is:
@@ -108,7 +121,7 @@ Future days can fall back to a daily maximum without an hour.
 
 The air card uses the consolidated Open-Meteo US AQI for its
 [category](https://www.airnow.gov/aqi/aqi-basics/) and panel color. PM2.5
-concentration is shown separately in µg/m³ (rendered as `ug/m3`). Forecast
+concentration is shown separately in µg/m³. Forecast
 rows still show hourly PM2.5 ranges and peak times.
 
 The script queries Todoist with `TODOIST_QUERY` for tasks due today or overdue.

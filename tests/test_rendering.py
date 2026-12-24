@@ -62,3 +62,36 @@ class RenderingTests(unittest.TestCase):
         empty = view.render_dashboard(DashboardData("", None, air, ()), NOW)
         self.assertNotEqual(missing.tobytes(), empty.tobytes())
         self.assertIn(ImageColor.getrgb(view.EPD_GREEN), {color for _, color in empty.getcolors()})
+
+
+class TypographyTests(unittest.TestCase):
+    def test_each_date_fits_beside_the_clock(self):
+        first = NOW.replace(month=1, day=1)
+        for offset in range(365):
+            text, size = view.display_date(first + timedelta(days=offset))
+            self.assertLessEqual(view.width(text, view.font(size)) + 1, 258, text)
+
+    def test_task_lines_fit_their_columns(self):
+        for title in ("COMPRAR MATERIALES DE ÓLEO", "W" * 300, "Reunión de mañana"):
+            with self.subTest(title=title):
+                lines = view.task_lines(title)
+                self.assertLessEqual(len(lines), 2)
+                self.assertLessEqual(view.width(lines[0], view.font(20)), 241)
+                if len(lines) == 2:
+                    self.assertLessEqual(view.width(lines[1], view.font(17)), 326)
+        self.assertTrue(view.task_lines("W" * 300)[-1].endswith("…"))
+
+    def test_accented_glyphs_and_units_are_present(self):
+        face = view.font(20)
+        missing = bytes(face.getmask("\uffff"))
+        for char in "áéíóúñ¿¡µ³…":
+            self.assertNotEqual(bytes(face.getmask(char)), missing, char)
+
+    def test_clock_and_due_column_gutters_are_clear(self):
+        image = view.render_dashboard(sample(), NOW)
+        for box, color in [
+            ((280, 0, 292, 82), view.EPD_BLACK),
+            ((298, 342, 306, 368), view.EPD_WHITE),
+        ]:
+            self.assertEqual(image.crop(box).getcolors()[0][1], ImageColor.getrgb(color))
+            self.assertEqual(len(image.crop(box).getcolors()), 1)
