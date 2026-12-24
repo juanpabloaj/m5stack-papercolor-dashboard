@@ -45,6 +45,37 @@ class LightTests(TestCase):
     def test_no_complete_window(self):
         self.assertIsNone(next_window({"sunrise": [None]}, NOW, LAT))
         self.assertIsNone(next_window(SOLAR, NOW, 89))
+        data = DashboardData("", None, AirQuality(None, None, {}), None)
+        image = view.render_dashboard(data, NOW)
+        self.assertEqual(image.getpixel((20, 90)), ImageColor.getrgb(view.EPD_WHITE))
+
+    def test_strict_highlight_threshold_and_end_for_both_events(self):
+        sunrise = next_window(SOLAR, NOW, LAT)
+        sunset = next_window(SOLAR, sunrise.end, LAT)
+        white = ImageColor.getrgb(view.EPD_WHITE)
+        for window in (sunrise, sunset):
+            weather = Weather("Santiago", 20, "Clear", (), None, None, window)
+            data = DashboardData("Santiago", weather, AirQuality(None, None, {}), ())
+            cutoff = window.event - timedelta(hours=2)
+            neutral = view.render_dashboard(data, cutoff)
+            self.assertEqual(
+                {rgb for _, rgb in neutral.crop((0, 69, 400, 100)).getcolors()},
+                {white, ImageColor.getrgb(view.EPD_BLACK)},
+            )
+            highlighted = view.render_dashboard(data, cutoff + timedelta(seconds=1))
+            self.assertNotEqual(view.content_digest(neutral), view.content_digest(highlighted))
+            for moment in (cutoff + timedelta(seconds=1), window.event,
+                           window.end - timedelta(seconds=1)):
+                image = view.render_dashboard(data, moment)
+                self.assertEqual(
+                    {image.getpixel((x, 70)) for x in (2, 398)},
+                    {ImageColor.getrgb(view.EPD_YELLOW), ImageColor.getrgb(view.EPD_BLUE)},
+                )
+            following = next_window(SOLAR, window.end, LAT)
+            new_data = replace(data, weather=replace(weather, light=following))
+            after = view.render_dashboard(new_data, window.end)
+            for x in (2, 398):
+                self.assertEqual(after.getpixel((x, 70)), white)
 
     def test_render_order_and_active_marker_trigger_refresh(self):
         am = next_window(SOLAR, NOW, LAT)
@@ -80,13 +111,25 @@ class TaskCountTests(TestCase):
             view, "draw_text_at_visible_top", wraps=view.draw_text_at_visible_top
         ) as draw:
             view.render_dashboard(data, NOW)
-        headings = [c.args[2] for c in draw.call_args_list if c.args[2].startswith("TASKS")]
-        self.assertEqual(headings, ["TASKS — 5 hidden · 12 pending"])
+        headings = [c.args[2] for c in draw.call_args_list if c.args[2] == "TASKS" or "pending" in c.args[2]]
+        self.assertEqual(headings, ["TASKS", "5 hidden · 12 pending"])
 
     def test_no_hidden_label_if_everything_fits(self):
-        self.assertEqual(view.task_heading(8, 8), "TASKS — 8 pending")
-        self.assertEqual(view.task_heading(0, 0), "TASKS — 0 pending")
-        self.assertEqual(view.task_heading(None, 0), "TASKS")
+        self.assertEqual(view.task_counts(8, 8), "8 pending")
+        self.assertEqual(view.task_counts(0, 0), "0 pending")
+        self.assertEqual(view.task_counts(None, 0), "")
+
+    def test_task_counts_share_a_right_edge(self):
+        white = ImageColor.getrgb(view.EPD_WHITE)
+        for total in (0, 6, 12, 12345):
+            data = DashboardData("", None, AirQuality(None, None, {}), (SHORT,) * total)
+            image = view.render_dashboard(data, NOW)
+            right = max(
+                x for x in range(100, 381)
+                if any(image.getpixel((x, y)) == white for y in range(305, 326))
+            )
+            self.assertLessEqual(abs(right - (view.WIDTH - 30)), 4)
+            self.assertEqual(len(image.crop((95, 305, 104, 326)).getcolors()), 1)
 
     @patch.dict(os.environ, {"TODOIST_API_TOKEN": "fake", "TODOIST_TASK_LIMIT": "1"})
     def test_count_all_pages_after_filtering(self):
