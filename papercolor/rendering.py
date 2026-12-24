@@ -376,6 +376,10 @@ def draw_forecast_rows(
 
 def draw_light_bar(draw: ImageDraw.ImageDraw, window: LightWindow, now: datetime) -> None:
     """Equal-width labels in chronological order, with the current phase marked."""
+    # Compare elapsed seconds across timezone offset changes. Keep both colors
+    # through the final phase, even after sunrise or sunset itself.
+    stamp = now.timestamp()
+    highlighted = window.event.timestamp() - 2 * 3600 < stamp < window.end.timestamp()
     phases = [("Blue", EPD_BLUE, EPD_WHITE), ("Golden", EPD_YELLOW, EPD_BLACK)]
     if not window.rising:
         phases.reverse()
@@ -383,8 +387,10 @@ def draw_light_bar(draw: ImageDraw.ImageDraw, window: LightWindow, now: datetime
     for i, (label, background, ink) in enumerate(phases):
         left = i * (WIDTH // 2)
         start, end = bounds[i:i + 2]
+        if not highlighted:
+            background, ink = EPD_WHITE, EPD_BLACK
         draw.rectangle((left, 69, left + WIDTH // 2 - 1, 99), fill=background)
-        active = start.timestamp() <= now.timestamp() < end.timestamp()
+        active = start.timestamp() <= stamp < end.timestamp()
         text = f"{label}  {start:%H:%M}–{end:%H:%M}"
         size = 17
         while width(text, font(size)) > 175:
@@ -393,6 +399,8 @@ def draw_light_bar(draw: ImageDraw.ImageDraw, window: LightWindow, now: datetime
         draw_text_at_visible_top(draw, (x, 78), text, size, ink, True)
         if active:
             draw.polygon([(x - 11, 79), (x - 11, 90), (x - 4, 84)], fill=ink)
+    if not highlighted:
+        draw.line((WIDTH // 2, 75, WIDTH // 2, 94), fill=EPD_BLACK)
 
 
 def task_layout(
@@ -410,12 +418,12 @@ def task_layout(
     return rows
 
 
-def task_heading(total: int | None, visible: int) -> str:
+def task_counts(total: int | None, visible: int) -> str:
     if total is None:
-        return "TASKS"
+        return ""
     hidden = total - visible
     prefix = f"{hidden} hidden · " if hidden > 0 else ""
-    return f"TASKS — {prefix}{total} pending"
+    return f"{prefix}{total} pending"
 
 
 def draw_task_header(
@@ -423,11 +431,17 @@ def draw_task_header(
 ) -> None:
     color = EPD_RED if total else EPD_BLUE
     draw.rounded_rectangle((18, y, WIDTH - 18, y + 30), radius=6, fill=color)
-    title = task_heading(total, visible)
+    inset = 30
+    draw_text_at_visible_top(draw, (inset, y + 6), "TASKS", 19, EPD_WHITE, True)
+    counts = task_counts(total, visible)
+    if not counts:
+        return
+    available = WIDTH - 2 * inset - width("TASKS", font(19)) - 16
     size = 19
-    while width(title, font(size)) + 1 > WIDTH - 60:
+    while width(counts, font(size)) + 1 > available:
         size -= 1
-    draw_text_at_visible_top(draw, (30, y + 6), title, size, EPD_WHITE, True)
+    x = WIDTH - inset - width(counts, font(size)) - 1  # faux bold adds one pixel
+    draw_text_at_visible_top(draw, (x, y + 6 + (19 - size) // 2), counts, size, EPD_WHITE, True)
 
 
 def display_date(now: datetime) -> tuple[str, int]:
@@ -491,7 +505,6 @@ def render_dashboard(
     muted = EPD_BLACK  # no native gray; hierarchy comes from size/weight
     red = EPD_RED
     green = EPD_GREEN
-    yellow = EPD_YELLOW
     line = EPD_BLACK   # thin black card borders read crisp on the panel
     air_label, air_fill, air_text = aqi_style(air.aqi)
 
@@ -506,10 +519,8 @@ def render_dashboard(
             day = WEEKDAY_ABBR[window.event.weekday()] + " "
         event = "sunrise" if window.rising else "sunset"
         solar = f"  |  {day}{event} {window.event:%H:%M}"
-    else:
-        draw.rectangle((0, 82, WIDTH, 94), fill=yellow)
-        if weather and weather.next_solar_time and weather.next_solar_label:
-            solar = f"  |  {weather.next_solar_label} {weather.next_solar_time}"
+    elif weather and weather.next_solar_time and weather.next_solar_label:
+        solar = f"  |  {weather.next_solar_label} {weather.next_solar_time}"
     place = data.location
     if data.cached:
         place = "Cached: " + ", ".join(data.cached)

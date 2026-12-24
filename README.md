@@ -128,9 +128,10 @@ rows still show hourly PM2.5 ranges and peak times.
 
 The script queries Todoist with `TODOIST_QUERY` for tasks due today or overdue.
 Tasks are sorted by due time/date, overdue tasks are marked in red with `!`, and
-the header shows `TASKS — 5 hidden · 12 pending` when seven of twelve tasks fit
-after wrapping. The total includes visible tasks. When every task fits, the
-header shows only the total, e.g. `TASKS — 6 pending`.
+the header keeps `TASKS` on the left and the counts on the right. When seven
+of twelve tasks fit after wrapping, the counts read `5 hidden · 12 pending`.
+The total includes visible tasks. When every task fits, only the total
+appears, e.g. `6 pending`.
 `TODOIST_TASK_LIMIT` now controls page size. All pages are fetched before
 filtering, sorting and measuring. An unavailable list does not report zero.
 
@@ -138,13 +139,16 @@ The strip under the date shows the first sunrise or sunset session that
 has not fully ended. The segments are labels in chronological order, not
 proportional lengths. A triangle marks the active segment at image generation
 time. The morning sequence is blue then golden, reversed in the evening.
-The header keeps the corresponding solar event until both phases end.
+Both intervals use black text on white until **less than two hours** remain
+before the displayed sunrise or sunset. Exactly two hours before the event
+the strip is still neutral. Both backgrounds stay colored through the last
+phase, then the next event takes over.
 
 Boundaries are approximate, anchored to Open-Meteo sunrise/sunset using
 [NOAA solar geometry](https://gml.noaa.gov/grad/solcalc/solareqns.PDF)
 and the [photographic altitude bands](https://astral.readthedocs.io/en/latest/package.html#astral.sun.blue_hour)
 of −6° to −4° and −4° to +6°. Terrain and cloud cover can change observed light.
-Without a complete window the original strip is used. A short phase can pass
+Without a complete window the colored strip is omitted. A short phase can pass
 between refreshes. Both the generator and device need to refresh to see it.
 
 ```sh
